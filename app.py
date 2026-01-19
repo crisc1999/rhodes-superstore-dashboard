@@ -5,12 +5,13 @@ import plotly.express as px
 
 st.set_page_config(page_title="Superstore Dashboard", layout="wide")
 
+DATA_PATH = os.path.join("data", "Superstore_Enriched.xlsx")
+
 # -----------------------------
 # LOAD + CLEAN DATA
 # -----------------------------
 @st.cache_data
-def load_data():
-    path = os.path.join("data", "Superstore_Enriched.xlsx")
+def load_data(path: str) -> pd.DataFrame:
     df = pd.read_excel(path)
 
     # Standardize column names
@@ -28,21 +29,35 @@ def load_data():
         df["ship_date"] = pd.to_datetime(df["ship_date"], errors="coerce")
 
     # Force key numeric fields
-    for col in ["sales", "profit", "days_to_ship"]:
+    for col in ["sales", "profit", "days_to_ship", "target_profit_margin"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # Recalculate profit margin in Python (reliable)
+    # Profit margin (row-level) - avoid divide by zero
     df["profit_margin"] = (df["profit"] / df["sales"]).where(df["sales"] != 0)
+
+    # Recompute above_target in Python for consistency
+    if "target_profit_margin" in df.columns:
+        df["above_target"] = df["profit_margin"] >= df["target_profit_margin"]
+    else:
+        # fallback if column not present
+        df["above_target"] = pd.NA
 
     return df
 
-df = load_data()
 
 # -----------------------------
 # PAGE TITLE
 # -----------------------------
 st.title("Superstore Sales & Operations Dashboard")
+st.caption("Built with pandas + Streamlit. Filters update KPIs and visuals.")
+
+# Load
+if not os.path.exists(DATA_PATH):
+    st.error(f"Missing data file: {DATA_PATH}")
+    st.stop()
+
+df = load_data(DATA_PATH)
 
 # -----------------------------
 # FILTERS
@@ -83,21 +98,43 @@ filtered = filtered[
 ]
 
 # -----------------------------
-# TRANSFORMATIONS
+# TOP KPIs (polish)
+# -----------------------------
+total_sales = filtered["sales"].sum(skipna=True)
+total_profit = filtered["profit"].sum(skipna=True)
+orders = len(filtered)
+
+overall_margin = (total_profit / total_sales) if total_sales else 0
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Orders", f"{orders:,}")
+k2.metric("Total Sales", f"${total_sales:,.0f}")
+k3.metric("Total Profit", f"${total_profit:,.0f}")
+k4.metric("Profit Margin", f"{overall_margin*100:.2f}%")
+
+st.divider()
+
+# -----------------------------
+# TRANSFORMATIONS (correct + interview-ready)
 # -----------------------------
 region_summary = (
     filtered.groupby("region", as_index=False)
     .agg(
         total_sales=("sales", "sum"),
         total_profit=("profit", "sum"),
-        avg_profit_margin=("profit_margin", "mean"),
         avg_days_to_ship=("days_to_ship", "mean"),
-        pct_above_target=("above_target", lambda x: (x == "Yes").mean() if x.notna().any() else 0),
+        pct_above_target=("above_target", "mean"),
     )
 )
 
-# Profit margin as percent for chart/table
-region_summary["avg_profit_margin_pct"] = (region_summary["avg_profit_margin"] * 100).fillna(0)
+# Weighted profit margin (best practice)
+region_summary["profit_margin_pct"] = (
+    (region_summary["total_profit"] / region_summary["total_sales"])
+    .where(region_summary["total_sales"] != 0) * 100
+).fillna(0)
+
+# Replace NaN pct_above_target with 0 if missing
+region_summary["pct_above_target"] = region_summary["pct_above_target"].fillna(0)
 
 # Shipping performance distribution
 if "ship_performance" in filtered.columns:
@@ -118,16 +155,16 @@ display_kpis = region_summary.rename(columns={
     "region": "Region",
     "total_sales": "Total Sales",
     "total_profit": "Total Profit",
-    "avg_profit_margin_pct": "Avg Profit Margin (%)",
+    "profit_margin_pct": "Profit Margin (%)",
     "avg_days_to_ship": "Avg Days to Ship",
     "pct_above_target": "% Above Target"
-})[["Region", "Total Sales", "Total Profit", "Avg Profit Margin (%)", "Avg Days to Ship", "% Above Target"]]
+})[["Region", "Total Sales", "Total Profit", "Profit Margin (%)", "Avg Days to Ship", "% Above Target"]]
 
 st.dataframe(
     display_kpis.style.format({
         "Total Sales": "${:,.0f}",
         "Total Profit": "${:,.0f}",
-        "Avg Profit Margin (%)": "{:.2f}",
+        "Profit Margin (%)": "{:.2f}",
         "Avg Days to Ship": "{:.2f}",
         "% Above Target": "{:.0%}"
     }),
@@ -153,22 +190,14 @@ with col2:
     fig_margin = px.bar(
         region_summary,
         x="region",
-        y="avg_profit_margin_pct",
-        title="Average Profit Margin by Region (%)",
-        labels={"region": "Region", "avg_profit_margin_pct": "Profit Margin (%)"},
-        text="avg_profit_margin_pct"
+        y="profit_margin_pct",
+        title="Profit Margin by Region (%)",
+        labels={"region": "Region", "profit_margin_pct": "Profit Margin (%)"},
+        text="profit_margin_pct"
     )
 
-    fig_margin.update_traces(
-        texttemplate="%{text:.1f}%",
-        textposition="outside"
-    )
-
-    fig_margin.update_yaxes(
-        zeroline=True,
-        zerolinewidth=2,
-        zerolinecolor="black"
-    )
+    fig_margin.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+    fig_margin.update_yaxes(zeroline=True, zerolinewidth=2, zerolinecolor="black")
 
     st.plotly_chart(fig_margin, use_container_width=True)
 
@@ -180,7 +209,6 @@ fig_ship = px.pie(
 )
 st.plotly_chart(fig_ship, use_container_width=True)
 
-st.caption("Built with pandas + Streamlit. Filters update KPIs and visuals.")
-
-
-
+with st.expander("Download filtered data"):
+    csv = filtered.to_csv(index=False).encode("utf-8")
+    st.download_button("Download CSV", csv, file_name="superstore_filtered.csv", mime="text/csv")
